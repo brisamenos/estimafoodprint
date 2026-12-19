@@ -742,6 +742,7 @@ async function _printSilentElectronAgora(html, opts = {}) {
       padding: PADDING !important;
       color: #000 !important;
       overflow: hidden !important;
+      orphans: 1; widows: 1;
     }
     [style*="width:"] { max-width: 100% !important; }
     img, svg, table, div, p, span { max-width: 100% !important; }
@@ -809,9 +810,23 @@ async function _printSilentElectronAgora(html, opts = {}) {
   if (!Number.isFinite(contentHeight) || contentHeight <= 0) contentHeight = 800;
   // 96 DPI: 1mm = 3.7795275px. Folga mínima de 1mm só pra não cortar última linha.
   const rawHeight = Math.ceil(contentHeight / 3.7795275) + 1;
-  const heightMm = Math.max(rawHeight, 20); // altura mínima de 20mm
+  let heightMm = Math.max(rawHeight, 20); // altura mínima de 20mm
 
   log('🖨️ Medido:', contentHeight + 'px →', heightMm + 'mm | largura:', widthMm + 'mm');
+
+  // Pedido muito longo: o driver da maioria das térmicas no Windows vem com o
+  // papel de 80 x 297 mm. Uma página única maior que isso sai cortada (o fim
+  // do pedido some). Então a comanda longa vira 2 ou mais páginas, cada uma
+  // abaixo do limite; o Chrome passa a linha inteira para a página seguinte,
+  // sem cortar texto no meio. Comanda curta continua igual (uma página só).
+  // Dá para mudar o limite em store 'maxPageMm' (ex.: 3000 em driver de rolo).
+  const limitePagina = Math.max(120, parseInt(store.get('maxPageMm')) || 260);
+  if (heightMm > limitePagina) {
+    const paginas = Math.ceil(heightMm / (limitePagina - 20));
+    const alturaPagina = Math.ceil(heightMm / paginas) + 20; // folga para a linha que passa para a próxima página
+    log('🖨️ Pedido longo (' + heightMm + 'mm): ' + paginas + ' páginas de ' + alturaPagina + 'mm (limite ' + limitePagina + 'mm)');
+    heightMm = alturaPagina;
+  }
 
   // PASSO 2: Gera HTML com @page size exato
   const printCss = applyVars(resetCSS, heightMm);
