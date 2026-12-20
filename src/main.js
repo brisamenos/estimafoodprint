@@ -794,8 +794,13 @@ async function _printSilentElectronAgora(html, opts = {}) {
     await measureWin.webContents.executeJavaScript('document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve()').catch(() => {});
     await new Promise(r => setTimeout(r, 200));
 
+    // Mede só o conteúdo do body. NÃO usar document.documentElement.scrollHeight:
+    // ele nunca é menor que a altura da janela de medição, então todo pedido
+    // "parecia" ter pelo menos a altura da janela. Com a divisão em páginas
+    // isso fazia pedido médio sair partido em 2, com espaço em branco e corte
+    // no meio. lastElementChild.bottom pega a margem do último bloco também.
     contentHeight = await measureWin.webContents.executeJavaScript(
-      'Math.max(document.body.scrollHeight, document.documentElement.scrollHeight, document.body.getBoundingClientRect().height)'
+      '(function(){var b=document.body;var r=b.getBoundingClientRect();var u=b.lastElementChild;var fim=u?u.getBoundingClientRect().bottom+(parseFloat(getComputedStyle(u).marginBottom)||0):0;return Math.ceil(Math.max(b.scrollHeight,r.height,fim-r.top));})()'
     );
   } catch (measureErr) {
     log('⚠️ Medição falhou, usando altura estimada:', measureErr.message);
@@ -820,10 +825,15 @@ async function _printSilentElectronAgora(html, opts = {}) {
   // abaixo do limite; o Chrome passa a linha inteira para a página seguinte,
   // sem cortar texto no meio. Comanda curta continua igual (uma página só).
   // Dá para mudar o limite em store 'maxPageMm' (ex.: 3000 em driver de rolo).
-  const limitePagina = Math.max(120, parseInt(store.get('maxPageMm')) || 260);
+  // 290 mm: só divide quando passaria mesmo dos 297 mm do driver. Cada divisão
+  // faz a impressora avançar e cortar o papel no meio do pedido, então é melhor
+  // dividir o mínimo possível (antes era 260 e pedido médio já saía em 2 partes).
+  const limitePagina = Math.max(120, parseInt(store.get('maxPageMm')) || 290);
   if (heightMm > limitePagina) {
-    const paginas = Math.ceil(heightMm / (limitePagina - 20));
-    const alturaPagina = Math.ceil(heightMm / paginas) + 20; // folga para a linha que passa para a próxima página
+    const paginas = Math.ceil(heightMm / (limitePagina - 30));
+    // folga de 30 mm: o bloco do cliente e o do pagamento não se partem entre
+    // páginas (vão inteiros para a próxima), então a página precisa de sobra.
+    const alturaPagina = Math.min(limitePagina, Math.ceil(heightMm / paginas) + 30);
     log('🖨️ Pedido longo (' + heightMm + 'mm): ' + paginas + ' páginas de ' + alturaPagina + 'mm (limite ' + limitePagina + 'mm)');
     heightMm = alturaPagina;
   }
