@@ -1,6 +1,6 @@
 {
   "name": "estimafood-print",
-  "version": "1.10.43",
+  "version": "1.10.44",
   "description": "EstimaFood — Impressão Automática para Restaurantes",
   "main": "src/main.js",
   "author": "EstimaFood",

@@ -9,6 +9,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const Store = require('electron-store');
+const textoTermica = require('./texto-termica');
 
 // ── Flags de inicialização (precisam vir ANTES do app.whenReady) ──
 // Desativa throttling de timers em janela escondida — sem isso, o polling
@@ -40,6 +41,8 @@ const store = new Store({
     autoStart: true,
     minimizeToTray: true,
     printCopies: 1,
+    modoTexto: false,  // true = cupom vai como texto (ESC/POS) em vez de imagem
+    textoColunas: 0,   // 0 = automático (48 na bobina de 80 mm, 32 na de 58 mm)
     printMethod: 'electron', // 'electron' | 'escpos-usb' | 'escpos-network'
     networkPrinterIp: '',
     networkPrinterPort: 9100,
@@ -576,6 +579,7 @@ function createTray() {
       label: '📄 Papel: ' + store.get('paperWidth') + 'mm',
       enabled: false
     },
+    _itemModoTexto(),
     { type: 'separator' },
     {
       label: '⚙️ Configurações',
@@ -648,6 +652,64 @@ function printSilentElectron(html, opts = {}) {
   return naFilaDeImpressao(() => _printSilentElectronAgora(html, opts));
 }
 
+// ── Modo texto (ver src/texto-termica.js) ───────────────────
+// Item do menu do ícone (perto do relógio) para ligar/desligar
+const _itemModoTexto = () => ({
+  label: 'Imprimir em modo texto (se sair caracteres estranhos)', type: 'checkbox', checked: !!store.get('modoTexto'),
+  click: (item) => {
+    store.set('modoTexto', item.checked);
+    log('🖨️ Modo texto', item.checked ? 'ligado' : 'desligado');
+    if (item.checked && process.platform === 'win32') textoTermica.preparar(_pastaTexto()).catch(e => log('⚠️ Preparar modo texto:', e.message));
+  },
+});
+// Impressora "de mentira" (PDF, OneNote, fax) não entende ESC/POS.
+const _IMPRESSORA_VIRTUAL = /pdf|xps|onenote|fax|image writer/i;
+const _pastaTexto = () => app.getPath('userData');
+
+// Lê o cupom numa janela escondida e devolve as linhas de texto
+async function _lerCupomComoTexto(html, cols) {
+  const corpo = (/<html/i.test(html) ? html : `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>${html}</body></html>`)
+    .replace(/<script[\s\S]*?<\/script>/gi, '');
+  // Só reforça a base; o tamanho e o negrito de cada parte vêm do cupom
+  const css = `<style>html,body{font-family:'Courier New',monospace}body{font-size:13px}.pt-center{text-align:center}.pt-large{font-size:17px;font-weight:bold}hr{border:none;border-top:1px dashed #000}</style>`;
+  const doc = /<head[^>]*>/i.test(corpo) ? corpo.replace(/<head[^>]*>/i, m => m + css) : css + corpo;
+  const arq = path.join(os.tmpdir(), 'ef-texto-' + Date.now() + '.html');
+  fs.writeFileSync(arq, doc, 'utf-8');
+  const win = new BrowserWindow({
+    show: false, width: 400, height: 800, focusable: false, skipTaskbar: true, // offscreen: ver _printSilentElectronAgora
+    webPreferences: { contextIsolation: true, nodeIntegration: false, offscreen: true },
+  });
+  try {
+    await win.loadFile(arq);
+    return await win.webContents.executeJavaScript(textoTermica.EXTRAIR(cols));
+  } finally {
+    try { if (!win.isDestroyed()) win.close(); } catch {}
+    try { fs.unlinkSync(arq); } catch {}
+  }
+}
+
+// Devolve true se imprimiu em texto; false = seguir pelo modo imagem
+async function _tentarModoTexto(html, printer, paperWidth) {
+  try {
+    if (process.platform !== 'win32') return false;
+    let alvo = printer;
+    if (!alvo) { try { alvo = ((await getSysPrinters()) || []).find(p => p.isDefault)?.name || ''; } catch {} }
+    if (_IMPRESSORA_VIRTUAL.test(alvo)) return false;
+    const cols = parseInt(store.get('textoColunas')) || (paperWidth === 58 ? 32 : 48);
+    const cupom = await _lerCupomComoTexto(html, cols);
+    if (cupom.imagem) { log('🖨️ Cupom com figura/QR Code: vai como imagem'); return false; }
+    if (!cupom.linhas.length) return false;
+    const bytes = textoTermica.montarBytes(cupom.linhas, cols);
+    await textoTermica.enviarRaw(bytes, alvo, _pastaTexto());
+    log('✅ Impresso em modo texto (' + bytes.length + ' bytes, ' + cols + ' colunas)' + (alvo ? ' → ' + alvo : ''));
+    return true;
+  } catch (e) {
+    // Nunca perde o pedido: se o texto não foi aceito, tenta como imagem
+    log('⚠️ Modo texto falhou, indo como imagem:', e.message);
+    return false;
+  }
+}
+
 async function _printSilentElectronAgora(html, opts = {}) {
   const printer = opts.printer || store.get('printer') || '';
   // Versões antigas do painel mandavam a ÁREA ÚTIL (48 ou 72) no lugar da
@@ -678,6 +740,11 @@ async function _printSilentElectronAgora(html, opts = {}) {
       // Falha ao LISTAR impressoras (cenário diferente de "não encontrada")
       // — não trava a impressão por causa disso, segue tentando.
     }
+  }
+
+  if (store.get('modoTexto') && !opts.imagem && await _tentarModoTexto(html, printer, paperWidth)) {
+    restoreKeyboardFocus();
+    return { ok: true, modo: 'texto' };
   }
 
   // ESTRATÉGIA UNIVERSAL: gera o PDF com a largura de ÁREA IMPRIMÍVEL MÍNIMA que
@@ -1482,6 +1549,8 @@ function setupIPC() {
       nome: store.get('nome'),
       sub: store.get('sub'),
       rodape: store.get('rodape'),
+      modoTexto: !!store.get('modoTexto'),
+      textoColunas: store.get('textoColunas') || 0,
       printMethod: store.get('printMethod'),
       networkPrinterIp: store.get('networkPrinterIp'),
       networkPrinterPort: store.get('networkPrinterPort'),
@@ -1503,6 +1572,11 @@ function setupIPC() {
     if (cfg.nome !== undefined)        store.set('nome', cfg.nome);
     if (cfg.sub !== undefined)         store.set('sub', cfg.sub);
     if (cfg.rodape !== undefined)      store.set('rodape', cfg.rodape);
+    if (cfg.textoColunas !== undefined) store.set('textoColunas', parseInt(cfg.textoColunas) || 0);
+    if (cfg.modoTexto !== undefined) {
+      store.set('modoTexto', !!cfg.modoTexto);
+      if (cfg.modoTexto && process.platform === 'win32') textoTermica.preparar(_pastaTexto()).catch(e => log('⚠️ Preparar modo texto:', e.message));
+    }
     if (cfg.printMethod !== undefined) store.set('printMethod', cfg.printMethod);
     if (cfg.networkPrinterIp !== undefined) store.set('networkPrinterIp', cfg.networkPrinterIp);
     if (cfg.networkPrinterPort !== undefined) store.set('networkPrinterPort', cfg.networkPrinterPort);
@@ -1526,6 +1600,7 @@ function setupIPC() {
         { type: 'separator' },
         { label: '🖨️ Impressora: ' + (store.get('printer') || 'Padrão do sistema'), enabled: false },
         { label: '📄 Papel: ' + store.get('paperWidth') + 'mm', enabled: false },
+        _itemModoTexto(),
         { type: 'separator' },
         {
           label: '⚙️ Configurações',
@@ -1609,6 +1684,7 @@ function setupIPC() {
       // Força largura TOTAL do papel pra régua sair completa (até ser cortada pela impressora)
       return await printSilentElectron(html, {
         paperWidth,
+        imagem: true, // a régua é um desenho
         printableWidth: paperWidth, // sem proteção: quero ver onde corta de verdade
       });
     } catch (e) {
